@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-gray-900 text-gray-100;
+  }
+}
+
+@layer components {
+  .card-frame {
+    @apply border-2 border-gray-600 rounded-lg p-4 bg-gray-800 shadow-lg;
+  }
+  
+  .mana-symbol {
+    @apply inline-block w-6 h-6 rounded-full text-center leading-6 text-white font-bold text-sm;
+  }
+  
+  .mana-white { @apply bg-mtg-white text-black; }
+  .mana-blue { @apply bg-mtg-blue; }
+  .mana-black { @apply bg-mtg-black; }
+  .mana-red { @apply bg-mtg-red; }
+  .mana-green { @apply bg-mtg-green; }
+  .mana-colorless { @apply bg-mtg-colorless; }
+}

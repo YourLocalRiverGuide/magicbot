@@ -1,0 +1,20 @@
+# Secrets
+bot/.env
+
+# Bot DB
+bot/data/*.sqlite
+
+# Bot build output
+bot/dist/
+
+# Dependencies
+node_modules/
+bot/node_modules/
+
+# Logs
+*.log
+
+# OS/IDE
+.DS_Store
+Thumbs.db
+.vscode/
