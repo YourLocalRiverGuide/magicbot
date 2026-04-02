@@ -72,10 +72,86 @@ type TradeRow = {
   fulfiller_method?: 'shipping' | 'pickup' | null;
 };
 
+type UserRepRow = {
+  guild_id: string;
+  user_id: string;
+  rep: number;
+  updated_at: string;
+};
+
 function usdToCents(usd: number | undefined): number | null {
   if (usd == null) return null;
   if (!Number.isFinite(usd)) return null;
   return Math.round(usd * 100);
+}
+
+async function getUserRep(db: Awaited<typeof dbPromise>, guildId: string, userId: string): Promise<number> {
+  const row = await db.get<UserRepRow>(
+    'SELECT guild_id, user_id, rep, updated_at FROM user_reputation WHERE guild_id = ? AND user_id = ?',
+    guildId,
+    userId
+  );
+  return row?.rep ?? 0;
+}
+
+async function setUserRep(db: Awaited<typeof dbPromise>, guildId: string, userId: string, rep: number): Promise<void> {
+  await db.run(
+    `INSERT INTO user_reputation (guild_id, user_id, rep, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(guild_id, user_id)
+     DO UPDATE SET rep = excluded.rep, updated_at = excluded.updated_at`,
+    guildId,
+    userId,
+    rep,
+    nowIso()
+  );
+}
+
+async function enforceRepThresholds(args: {
+  db: Awaited<typeof dbPromise>;
+  guild: Guild;
+  userId: string;
+  rep: number;
+  reason: string;
+}): Promise<void> {
+  const { guild, userId, rep, reason } = args;
+
+  if (rep <= -10) {
+    try {
+      await guild.members.ban(userId, { reason: `Reputation <= -10. ${reason}` });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (rep <= -5) {
+    try {
+      const user = await client.users.fetch(userId);
+      await user
+        .send(
+          `Warning: your trader reputation is now ${rep}. At -10 reputation you will be banned from ${guild.name}. Reason: ${reason}`
+        )
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function addRep(args: {
+  db: Awaited<typeof dbPromise>;
+  guild: Guild;
+  userId: string;
+  delta: number;
+  reason: string;
+}): Promise<number> {
+  const { db, guild, userId, delta, reason } = args;
+  const current = await getUserRep(db, guild.id, userId);
+  const next = current + delta;
+  await setUserRep(db, guild.id, userId, next);
+  await enforceRepThresholds({ db, guild, userId, rep: next, reason });
+  return next;
 }
 
 async function ensureRulesAckMessage(guild: Guild): Promise<void> {
@@ -256,6 +332,22 @@ async function updateTradeListingMessage(db: Awaited<typeof dbPromise>, guild: G
     embed.setTitle(`Trade #${tradeId} (${trade.listing_type})`);
     embed.setFooter({ text: `Status: ${trade.status}` });
 
+    try {
+      const rep = await getUserRep(db, guild.id, trade.creator_user_id);
+      const existing = embed.data.fields ?? [];
+      const filtered = existing.filter((f) => f.name !== 'Reputation');
+      embed.setFields(
+        ...filtered,
+        {
+          name: 'Reputation',
+          value: `${rep}`,
+          inline: true
+        }
+      );
+    } catch {
+      // ignore
+    }
+
     if (trade.listing_image_url) {
       embed.setImage(trade.listing_image_url);
     }
@@ -309,7 +401,8 @@ async function requireTicketChannel(
   trade: TradeRow
 ): Promise<boolean> {
   // Before accept, there's no ticket yet.
-  if (trade.status === 'OPEN') return true;
+  // However, if a ticket exists (we create one on offer), enforce using it.
+  if (trade.status === 'OPEN' && !trade.ticket_channel_id) return true;
 
   // After accept, everything should happen in the ticket.
   if (!trade.ticket_channel_id) {
@@ -495,11 +588,13 @@ async function createOfferForTrade(args: {
   offerUserId: string;
   channelId: string | null;
   cardNames: string[];
+  imageUrl?: string | null;
+  photoLater?: boolean;
   condition: 'NM' | 'LP' | 'MP' | 'HP';
   foil: boolean;
   cashUsd: number;
 }): Promise<{ offerId: number; dmWarning: string }> {
-  const { db, guild, tradeId, offerUserId, channelId, cardNames, condition, foil, cashUsd } = args;
+  const { db, guild, tradeId, offerUserId, channelId, cardNames, imageUrl, photoLater, condition, foil, cashUsd } = args;
 
   const trade = await db.get<TradeRow>('SELECT * FROM trades WHERE id = ? AND guild_id = ?', tradeId, guild.id);
   if (!trade) throw new Error('Trade not found.');
@@ -507,6 +602,18 @@ async function createOfferForTrade(args: {
   if (trade.creator_user_id === offerUserId) throw new Error('You cannot offer on your own trade.');
   if (!channelId) throw new Error('Offers must be made from the trade listing channel.');
   if (trade.listing_channel_id && channelId !== trade.listing_channel_id) throw new Error('Offers must be made from the trade listing channel.');
+
+  // This bot currently supports one active offer at a time per trade so the ticket can be shared.
+  // If you want multiple simultaneous offers, we can extend the DB to track ticket per-offer.
+  const anyOpenOffer = await db.get<{ id: number }>(
+    "SELECT id FROM offers WHERE trade_id = ? AND status = 'OPEN' LIMIT 1",
+    tradeId
+  );
+  if (anyOpenOffer) {
+    throw new Error(
+      `This trade already has an active offer (#${anyOpenOffer.id}). Use the ticket to accept or decline it before new offers can be made.`
+    );
+  }
 
   const last = lastOfferByUser.get(offerUserId) ?? 0;
   if (Date.now() - last < OFFER_RATE_LIMIT_MS) {
@@ -602,6 +709,54 @@ async function createOfferForTrade(args: {
     });
   } catch {
     dmWarning = ' (Warning: could not DM the trade creator; they may have DMs disabled.)';
+  }
+
+  // Create ticket channel immediately so the two traders can chat.
+  // Store ticket on the trade for now (single active offer model).
+  try {
+    if (!trade.ticket_channel_id) {
+      const ticketId = await createTradeTicketChannel(db, guild, trade, offerUserId);
+      if (ticketId) {
+        await db.run(
+          'UPDATE trades SET ticket_channel_id = ?, updated_at = ? WHERE id = ? AND guild_id = ?',
+          ticketId,
+          nowIso(),
+          tradeId,
+          guild.id
+        );
+
+        const ch = await guild.channels.fetch(ticketId).catch(() => null);
+        if (ch && ch.type === ChannelType.GuildText) {
+          const ticket = ch as TextChannel;
+          const modeText = trade.listing_type === 'IN'
+            ? `Trade IN: <@${trade.creator_user_id}> requested cards. <@${offerUserId}> is offering to provide them.`
+            : `Trade OUT: <@${trade.creator_user_id}> is offering cards. <@${offerUserId}> is offering to trade for them.`;
+
+          await ticket.send(
+            `${modeText}\n` +
+              `Next steps:\n` +
+              `- Discuss what the trade-back will be.\n` +
+              (trade.listing_type === 'IN'
+                ? `- <@${trade.creator_user_id}>: use /trade accept-with trade_id:${tradeId} offer_id:${offerId} cards:<your cards> (optional image)\n`
+                : `- <@${trade.creator_user_id}>: use /trade accept trade_id:${tradeId} offer_id:${offerId} when ready\n`) +
+              `- Photos: upload with /trade photo trade_id:${tradeId} (attach image).\n`
+          );
+
+          if (!photoLater && imageUrl) {
+            const imgEmbed = new EmbedBuilder()
+              .setTitle(`Offer photo for Trade #${tradeId}`)
+              .setDescription(`Uploaded by <@${offerUserId}>`) 
+              .setImage(imageUrl)
+              .setTimestamp(new Date());
+            await ticket.send({ embeds: [imgEmbed] });
+          } else {
+            await ticket.send(`Offerer will send a photo later in this ticket.`);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore ticket creation failures here; accept flow will still try again later.
   }
 
   return { offerId, dmWarning };
@@ -896,15 +1051,27 @@ client.on('interactionCreate', async (interaction) => {
       await handleVerify(interaction);
       return;
     }
-  } catch (e) {
-    console.error(e);
-    if (interaction.isRepliable()) {
-      const msg = e instanceof Error ? e.message : 'Unknown error';
-      if (interaction.deferred || interaction.replied) {
-        await interaction.followUp({ content: `Error: ${msg}`, ephemeral: true });
-      } else {
-        await interaction.reply({ content: `Error: ${msg}`, ephemeral: true });
+    if (interaction.commandName === 'rep') {
+      if (!interaction.inGuild() || !interaction.guild) {
+        await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
+        return;
       }
+
+      await interaction.deferReply({ ephemeral: true });
+      const target = interaction.options.getUser('user', false) ?? interaction.user;
+      const db = await dbPromise;
+      const rep = await getUserRep(db, interaction.guildId, target.id);
+      await interaction.editReply({ content: `${target.username}'s reputation: ${rep}` });
+      return;
+    }
+  } catch (e) {
+    console.error('interaction error', e);
+    try {
+      if (interaction.isRepliable()) {
+        await interaction.reply({ content: 'Something went wrong.', ephemeral: true });
+      }
+    } catch {
+      // ignore
     }
   }
 });
@@ -1042,6 +1209,13 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
       .setFooter({ text: 'Use /trade offer trade_id:<id> to submit an offer.' })
       .setTimestamp(new Date());
 
+    try {
+      const rep = await getUserRep(db, interaction.guildId, interaction.user.id);
+      embed.addFields({ name: 'Reputation', value: `${rep}`, inline: true });
+    } catch {
+      // ignore
+    }
+
     // Listing image has priority; otherwise fallback to first Scryfall image.
     if (listingImageUrl) embed.setImage(listingImageUrl);
     else if (firstImageUrl) embed.setImage(firstImageUrl);
@@ -1141,6 +1315,8 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
 
     const tradeId = interaction.options.getInteger('trade_id', true);
     const cardNames = splitCardNames(interaction.options.getString('cards', true));
+    const attachment = interaction.options.getAttachment('image', false) as Attachment | null;
+    const photoLater = interaction.options.getBoolean('photo_later') ?? false;
     const condition = interaction.options.getString('condition', true) as 'NM' | 'LP' | 'MP' | 'HP';
     const foil = interaction.options.getBoolean('foil') ?? false;
     const cashUsd = interaction.options.getNumber('cash') ?? 0;
@@ -1158,6 +1334,8 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
         offerUserId: interaction.user.id,
         channelId: interaction.channelId,
         cardNames,
+        imageUrl: attachment?.url ?? null,
+        photoLater,
         condition,
         foil,
         cashUsd
@@ -1167,6 +1345,263 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
       const msg = e instanceof Error ? e.message : 'Unknown error';
       await interaction.reply({ content: `Error: ${msg}`, ephemeral: true });
     }
+    return;
+  }
+
+  if (sub === 'accept-with') {
+    if (!interaction.inGuild() || !interaction.guild) {
+      await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
+      return;
+    }
+    if (!(await requireCertifiedTrader(interaction))) return;
+
+    await interaction.deferReply({ ephemeral: true });
+
+    const tradeId = interaction.options.getInteger('trade_id', true);
+    const providedOfferId = interaction.options.getInteger('offer_id', false);
+    const giveCardNames = splitCardNames(interaction.options.getString('cards', true));
+    const condition = interaction.options.getString('condition', true) as 'NM' | 'LP' | 'MP' | 'HP';
+    const foil = interaction.options.getBoolean('foil') ?? false;
+    const attachment = interaction.options.getAttachment('image', false) as Attachment | null;
+
+    const db = await dbPromise;
+    const trade = await db.get<TradeRow>('SELECT * FROM trades WHERE id = ? AND guild_id = ?', tradeId, interaction.guildId);
+    if (!trade) {
+      await interaction.editReply({ content: 'Trade not found.' });
+      return;
+    }
+    if (trade.listing_type !== 'IN') {
+      await interaction.editReply({ content: 'accept-with is only for Trade IN listings.' });
+      return;
+    }
+    if (trade.creator_user_id !== interaction.user.id) {
+      await interaction.editReply({ content: 'Only the trade creator can accept an offer.' });
+      return;
+    }
+    if (trade.status !== 'OPEN') {
+      await interaction.editReply({ content: `Trade is not open (status=${trade.status}).` });
+      return;
+    }
+    if (!(await requireTicketChannel(interaction, trade))) return;
+
+    let offer:
+      | { id: number; offer_user_id: string; status: string }
+      | null
+      | undefined;
+
+    if (providedOfferId != null) {
+      offer = await db.get<{ id: number; offer_user_id: string; status: string }>(
+        'SELECT id, offer_user_id, status FROM offers WHERE id = ? AND trade_id = ?',
+        providedOfferId,
+        tradeId
+      );
+    } else {
+      const openOffers = (await db.all(
+        "SELECT id, offer_user_id, status FROM offers WHERE trade_id = ? AND status = 'OPEN' ORDER BY id ASC",
+        tradeId
+      )) as Array<{ id: number; offer_user_id: string; status: string }>;
+
+      if (openOffers.length === 0) {
+        await interaction.editReply({ content: 'There are no OPEN offers to accept for this trade.' });
+        return;
+      }
+      if (openOffers.length > 1) {
+        await interaction.editReply({
+          content:
+            'Multiple OPEN offers exist. Re-run with an offer_id:\n' +
+            openOffers.map((o) => `- offer_id:${o.id} from <@${o.offer_user_id}>`).join('\n')
+        });
+        return;
+      }
+      offer = openOffers[0];
+    }
+
+    if (!offer) {
+      await interaction.editReply({ content: 'Offer not found for this trade.' });
+      return;
+    }
+    if (offer.status !== 'OPEN') {
+      await interaction.editReply({ content: `Offer is not open (status=${offer.status}).` });
+      return;
+    }
+
+    // Pre-validate Scryfall lookups.
+    const resolvedCards: Array<{ card: Awaited<ReturnType<typeof lookupCardByName>>; imageUrl?: string; price?: number }> = [];
+    for (const name of giveCardNames) {
+      const card = await lookupCardByName(name);
+      const imageUrl = getBestImageUrl(card);
+      const price = getRoughUsdPrice(card, foil);
+      resolvedCards.push({ card, imageUrl, price });
+    }
+
+    try {
+      await db.run('BEGIN IMMEDIATE');
+
+      const freshTrade = await db.get<TradeRow>('SELECT * FROM trades WHERE id = ? AND guild_id = ?', tradeId, interaction.guildId);
+      if (!freshTrade) throw new Error('Trade not found.');
+      if (freshTrade.status !== 'OPEN') throw new Error(`Trade is not open (status=${freshTrade.status}).`);
+
+      const freshOffer = await db.get<{ id: number; offer_user_id: string; status: string }>(
+        'SELECT id, offer_user_id, status FROM offers WHERE id = ? AND trade_id = ?',
+        offer.id,
+        tradeId
+      );
+      if (!freshOffer) throw new Error('Offer not found for this trade.');
+      if (freshOffer.status !== 'OPEN') throw new Error(`Offer is not open (status=${freshOffer.status}).`);
+
+      // Add what the creator will give back onto the offer as "offer_gets".
+      for (const { card, imageUrl, price } of resolvedCards) {
+        await db.run(
+          `INSERT INTO offer_items (offer_id, side, card_name, scryfall_id, image_url, price_cents, is_foil, condition)
+           VALUES (?, 'offer_gets', ?, ?, ?, ?, ?, ?)`,
+          offer.id,
+          card.name,
+          card.id,
+          attachment?.url ?? imageUrl ?? null,
+          usdToCents(price),
+          foil ? 1 : 0,
+          condition
+        );
+      }
+
+      assertTransition(freshTrade.status, 'PENDING_PHOTOS');
+
+      await db.run(`UPDATE offers SET status = 'ACCEPTED', updated_at = ? WHERE id = ?`, nowIso(), offer.id);
+      await db.run(
+        `UPDATE offers SET status = 'REJECTED', updated_at = ? WHERE trade_id = ? AND id != ?`,
+        nowIso(),
+        tradeId,
+        offer.id
+      );
+
+      await db.run(
+        `UPDATE trades
+         SET accepted_offer_id = ?, fulfiller_user_id = ?, status = 'PENDING_PHOTOS', updated_at = ?
+         WHERE id = ? AND guild_id = ?`,
+        offer.id,
+        offer.offer_user_id,
+        nowIso(),
+        tradeId,
+        interaction.guildId
+      );
+
+      await db.run('COMMIT');
+    } catch (e) {
+      await db.run('ROLLBACK').catch(() => {});
+      const msg = e instanceof Error ? e.message : 'Unknown error';
+      await interaction.editReply({ content: `Error: ${msg}` });
+      return;
+    }
+
+    if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+      const ticket = interaction.channel as TextChannel;
+      if (attachment?.url) {
+        const imgEmbed = new EmbedBuilder()
+          .setTitle(`Creator trade-back photo for Trade #${tradeId}`)
+          .setDescription(`Uploaded by <@${interaction.user.id}>`)
+          .setImage(attachment.url)
+          .setTimestamp(new Date());
+        await ticket.send({ embeds: [imgEmbed] }).catch(() => {});
+      }
+      await ticket
+        .send(
+          `Offer accepted. Next: <@${offer.offer_user_id}> upload your photo with /trade photo trade_id:${tradeId} (attach image). ` +
+            `Then <@${trade.creator_user_id}> verifies with /trade verify trade_id:${tradeId}.`
+        )
+        .catch(() => {});
+    }
+
+    if (interaction.guild) {
+      await updateTradeListingMessage(db, interaction.guild, tradeId);
+    }
+
+    await interaction.editReply({ content: `Accepted offer #${offer.id} for Trade #${tradeId}.` });
+    return;
+  }
+
+  if (sub === 'decline') {
+    if (!interaction.inGuild() || !interaction.guild) {
+      await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
+      return;
+    }
+    if (!(await requireCertifiedTrader(interaction))) return;
+
+    await interaction.deferReply({ ephemeral: true });
+
+    const tradeId = interaction.options.getInteger('trade_id', true);
+    const providedOfferId = interaction.options.getInteger('offer_id', false);
+    const db = await dbPromise;
+    const trade = await db.get<TradeRow>('SELECT * FROM trades WHERE id = ? AND guild_id = ?', tradeId, interaction.guildId);
+    if (!trade) {
+      await interaction.editReply({ content: 'Trade not found.' });
+      return;
+    }
+
+    if (!(await requireTicketChannel(interaction, trade))) return;
+
+    let offer:
+      | { id: number; offer_user_id: string; status: string }
+      | null
+      | undefined;
+
+    if (providedOfferId != null) {
+      offer = await db.get<{ id: number; offer_user_id: string; status: string }>(
+        'SELECT id, offer_user_id, status FROM offers WHERE id = ? AND trade_id = ?',
+        providedOfferId,
+        tradeId
+      );
+    } else {
+      offer = await db.get<{ id: number; offer_user_id: string; status: string }>(
+        "SELECT id, offer_user_id, status FROM offers WHERE trade_id = ? AND status = 'OPEN' ORDER BY id ASC LIMIT 1",
+        tradeId
+      );
+    }
+
+    if (!offer) {
+      await interaction.editReply({ content: 'No OPEN offer found to decline.' });
+      return;
+    }
+    if (offer.status !== 'OPEN') {
+      await interaction.editReply({ content: `Offer is not open (status=${offer.status}).` });
+      return;
+    }
+
+    const isCreator = interaction.user.id === trade.creator_user_id;
+    const isOfferer = interaction.user.id === offer.offer_user_id;
+    if (!isCreator && !isOfferer) {
+      await interaction.editReply({ content: 'Only the trade creator or current offerer can decline this offer.' });
+      return;
+    }
+
+    try {
+      await db.run('BEGIN IMMEDIATE');
+      await db.run(`UPDATE offers SET status = 'REJECTED', updated_at = ? WHERE id = ?`, nowIso(), offer.id);
+      await db.run(
+        `UPDATE trades SET ticket_channel_id = NULL, updated_at = ? WHERE id = ? AND guild_id = ? AND status = 'OPEN'`,
+        nowIso(),
+        tradeId,
+        interaction.guildId
+      );
+      await db.run('COMMIT');
+    } catch (e) {
+      await db.run('ROLLBACK').catch(() => {});
+      const msg = e instanceof Error ? e.message : 'Unknown error';
+      await interaction.editReply({ content: `Error: ${msg}` });
+      return;
+    }
+
+    // Delete the ticket channel after declining.
+    try {
+      if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+        const ch = interaction.channel as TextChannel;
+        await ch.send(`Offer #${offer.id} declined. Re-opening trade for new offers...`).catch(() => {});
+        await ch.delete('Trade offer declined; ticket no longer needed').catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+
+    await interaction.editReply({ content: `Declined offer #${offer.id} and reopened Trade #${tradeId}.` });
     return;
   }
 
@@ -1194,12 +1629,23 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
       await interaction.editReply({ content: 'Trade not found.' });
       return;
     }
+
+    if (!(await requireTicketChannel(interaction, trade))) return;
+
     if (trade.creator_user_id !== interaction.user.id) {
       await interaction.editReply({ content: 'Only the trade creator can accept an offer.' });
       return;
     }
     if (trade.status !== 'OPEN') {
       await interaction.editReply({ content: `Trade is not open (status=${trade.status}).` });
+      return;
+    }
+
+    if (trade.listing_type === 'IN') {
+      await interaction.editReply({
+        content:
+          'For Trade IN listings, use /trade accept-with in the ticket channel so you can specify what you will trade back.'
+      });
       return;
     }
 
@@ -1246,16 +1692,19 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
       return;
     }
 
-    // Create ticket first; if this fails, do not change DB state.
-    const ticketId = await createTradeTicketChannelNoDb(interaction.guild, tradeId, trade.creator_user_id, offer.offer_user_id);
+    // Ticket should already exist (created at offer time). If not, create it now.
+    let ticketId = trade.ticket_channel_id ?? null;
     if (!ticketId) {
-      await notifyAdminTicketFailure(interaction.guild, tradeId);
-      await interaction.editReply({
-        content:
-          `Failed to create the ticket channel, so the trade was not updated. ` +
-          `Please try again, or fix permissions/category and retry. (Trade #${tradeId})`
-      });
-      return;
+      ticketId = await createTradeTicketChannelNoDb(interaction.guild, tradeId, trade.creator_user_id, offer.offer_user_id);
+      if (!ticketId) {
+        await notifyAdminTicketFailure(interaction.guild, tradeId);
+        await interaction.editReply({
+          content:
+            `Failed to create the ticket channel, so the trade was not updated. ` +
+            `Please try again, or fix permissions/category and retry. (Trade #${tradeId})`
+        });
+        return;
+      }
     }
 
     try {
@@ -1414,9 +1863,18 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
       // ignore
     }
 
+    // Also post an embed into the ticket channel so the image is easy to view.
+    if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+      const imgEmbed = new EmbedBuilder()
+        .setTitle(`Fulfiller photo for Trade #${tradeId}`)
+        .setDescription(`Uploaded by <@${interaction.user.id}>`)
+        .setImage(attachment.url)
+        .setTimestamp(new Date());
+      await (interaction.channel as TextChannel).send({ embeds: [imgEmbed] }).catch(() => {});
+    }
+
     await interaction.reply({
-      content:
-        `Photo uploaded for Trade #${tradeId}. The trade listing message has been updated with a link to the photo.`,
+      content: `Photo uploaded for Trade #${tradeId}.`,
       ephemeral: true
     });
     return;
@@ -1635,6 +2093,27 @@ async function handleTrade(interaction: ChatInputCommandInteraction) {
     if (creatorDone && fulfillerDone) {
       assertTransition(trade.status, 'DONE');
       await db.run(`UPDATE trades SET status = 'DONE', updated_at = ? WHERE id = ?`, nowIso(), tradeId);
+
+      try {
+        await addRep({
+          db,
+          guild: interaction.guild,
+          userId: trade.creator_user_id,
+          delta: 1,
+          reason: `Completed Trade #${tradeId}`
+        });
+        if (trade.fulfiller_user_id) {
+          await addRep({
+            db,
+            guild: interaction.guild,
+            userId: trade.fulfiller_user_id,
+            delta: 1,
+            reason: `Completed Trade #${tradeId}`
+          });
+        }
+      } catch {
+        // ignore
+      }
 
       await updateTradeListingMessage(db, interaction.guild, tradeId);
 

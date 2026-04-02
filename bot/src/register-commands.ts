@@ -43,6 +43,18 @@ const commands = [
         .setDescription('Offer to fulfill a trade')
         .addIntegerOption((o) => o.setName('trade_id').setDescription('Trade ID').setRequired(true))
         .addStringOption((o) => o.setName('cards').setDescription('Comma-separated card names you offer').setRequired(true))
+        .addAttachmentOption((o) =>
+          o
+            .setName('image')
+            .setDescription('Optional photo of your offered card(s). If omitted, you can send it later in the ticket.')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('photo_later')
+            .setDescription('If true, you will send your photo later in the ticket channel')
+            .setRequired(false)
+        )
         .addStringOption((o) =>
           o
             .setName('condition')
@@ -62,6 +74,40 @@ const commands = [
       sc
         .setName('accept')
         .setDescription('Accept an offer on your trade')
+        .addIntegerOption((o) => o.setName('trade_id').setDescription('Trade ID').setRequired(true))
+        .addIntegerOption((o) => o.setName('offer_id').setDescription('Offer ID (optional if only one open offer)').setRequired(false))
+    )
+    .addSubcommand((sc) =>
+      sc
+        .setName('accept-with')
+        .setDescription('Trade IN only: accept an offer and specify what you will trade back')
+        .addIntegerOption((o) => o.setName('trade_id').setDescription('Trade ID').setRequired(true))
+        .addIntegerOption((o) => o.setName('offer_id').setDescription('Offer ID (optional if only one open offer)').setRequired(false))
+        .addStringOption((o) => o.setName('cards').setDescription('Comma-separated card names you will give').setRequired(true))
+        .addStringOption((o) =>
+          o
+            .setName('condition')
+            .setDescription('Estimated condition')
+            .setRequired(true)
+            .addChoices(
+              { name: 'Near Mint', value: 'NM' },
+              { name: 'Light Play', value: 'LP' },
+              { name: 'Medium Play', value: 'MP' },
+              { name: 'Heavy Play', value: 'HP' }
+            )
+        )
+        .addBooleanOption((o) => o.setName('foil').setDescription('Foil? Applies to all cards in this command'))
+        .addAttachmentOption((o) =>
+          o
+            .setName('image')
+            .setDescription('Optional photo of the card(s) you will trade back (sent into the ticket)')
+            .setRequired(false)
+        )
+    )
+    .addSubcommand((sc) =>
+      sc
+        .setName('decline')
+        .setDescription('Decline an offer in a ticket channel and reopen the trade')
         .addIntegerOption((o) => o.setName('trade_id').setDescription('Trade ID').setRequired(true))
         .addIntegerOption((o) => o.setName('offer_id').setDescription('Offer ID (optional if only one open offer)').setRequired(false))
     )
@@ -143,6 +189,12 @@ const commands = [
     .setName('verify')
     .setDescription('Admin: verify photos and move trade forward')
     .addIntegerOption((o) => o.setName('trade_id').setDescription('Trade ID').setRequired(true))
+
+  ,
+  new SlashCommandBuilder()
+    .setName('rep')
+    .setDescription('Show a user\'s trader reputation')
+    .addUserOption((o) => o.setName('user').setDescription('User to look up').setRequired(false))
 ].map((c) => c.toJSON());
 
 async function main() {

@@ -20,6 +20,14 @@ export async function openDb(dbPath: string): Promise<Db> {
       value TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS user_reputation (
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      rep INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (guild_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS trades (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       guild_id TEXT NOT NULL,
